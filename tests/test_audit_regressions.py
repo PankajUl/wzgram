@@ -138,6 +138,7 @@ async def test_the_token_bucket_lets_only_one_waiter_wait(monkeypatch):
 
 
 class _PoolSession:
+    auth_key_rejected = False
     def __init__(self, started: bool):
         self.is_started = asyncio.Event()
         self.results = {}
@@ -3795,6 +3796,7 @@ async def test_a_media_session_handed_out_is_not_reaped_before_its_first_request
     import time
 
     class _MediaSession:
+        auth_key_rejected = False
         results = {}
         is_restarting = False
 
@@ -3815,6 +3817,7 @@ async def test_a_media_session_handed_out_is_not_reaped_before_its_first_request
         def __init__(self):
             self.media_session_pools = {2: [_MediaSession()]}
             self._media_sessions_locks = {}
+            self._media_pool_users = {}
             self.media_sessions = {}
             self.sessions = {}
             self._session_locks = {}

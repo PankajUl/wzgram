@@ -791,6 +791,7 @@ class ReapableClient:
     def __init__(self):
         self.media_session_pools = {}
         self._media_sessions_locks = {}
+        self._media_pool_users = {}
         self.media_sessions = {}
         self.sessions = {}
         self._session_locks = {}
@@ -1453,7 +1454,7 @@ async def test_uploads_draw_on_the_shared_budget(tmp_path):
 
     dc = FakeDC(size, step=0.00002)
     client = make_client(dc, "upbudget", pool=dc.pool(4))
-    client.me = NS(is_bot=False, is_premium=False)
+    client.me = NS(is_bot=False, is_premium=True)
     await client.storage.open()
 
     budget = client.read_ahead_slots
@@ -2511,3 +2512,54 @@ async def test_an_unbounded_start_says_something_before_the_second_minute(monkey
         f"that cannot reach Telegram looks hung with no output at all "
         f"({_NeverConnects.attempts} attempts made silently)"
     )
+
+
+class _CancelledStartClient(_StartClient):
+    async def get_me(self):
+        raise asyncio.CancelledError
+
+
+async def test_a_cancelled_start_still_disconnects():
+    client = _CancelledStartClient()
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.start()
+
+    assert client.disconnected
+
+
+class _RejectingConnection:
+    def __init__(self, packets):
+        self.packets = list(packets)
+
+    async def recv(self):
+        return self.packets.pop(0)
+
+
+async def _receive(session, packet):
+    session.connection = _RejectingConnection([packet])
+    session.is_started.clear()
+    await session.recv_worker()
+
+
+async def test_a_session_counts_the_times_its_key_is_refused():
+    session = make_session()
+    refused = (-404).to_bytes(4, "little", signed=True)
+
+    for _ in range(Session.KEY_REJECTIONS - 1):
+        await _receive(session, refused)
+
+    assert not session.auth_key_rejected
+
+    await _receive(session, refused)
+
+    assert session.auth_key_rejected
+
+
+async def test_a_flood_on_the_transport_is_not_a_refused_key():
+    session = make_session()
+
+    for _ in range(Session.KEY_REJECTIONS):
+        await _receive(session, (-429).to_bytes(4, "little", signed=True))
+
+    assert not session.auth_key_rejected

@@ -30,7 +30,7 @@ import pytest
 import pyrogram
 from pyrogram import raw, enums, types, Client, utils
 from pyrogram.crypto import aes
-from pyrogram.errors import CDNFileHashMismatch
+from pyrogram.errors import CDNFileHashMismatch, ServiceUnavailable
 from pyrogram.file_id import FileType, FileId
 from tests.e2e import FakeDC, document, make_client as make_e2e_client
 
@@ -64,6 +64,8 @@ class FakeClient:
     def __init__(self, chunks):
         self.get_file_semaphore = asyncio.Semaphore(1)
         self._media_pool_demand = {}
+        self._transfer_shared = {}
+        self._media_pool_users = {}
         self.me = SimpleNamespace(is_bot=True, is_premium=False)
         self.session = FakeSession(chunks)
 
@@ -140,6 +142,66 @@ async def test_a_download_ends_when_its_workers_do(tmp_path):
     )
 
     assert path is not None
+
+
+class BusySession(FakeSession):
+    def __init__(self, chunks, failures):
+        super().__init__(chunks)
+        self.failures = failures
+
+    async def invoke(self, query, **kwargs):
+        if query.offset and self.failures:
+            self.failures -= 1
+            raise ServiceUnavailable(rpc_name="upload.GetFile", is_signed=True)
+
+        return await super().invoke(query, **kwargs)
+
+
+async def test_a_download_outlasts_a_busy_datacentre(tmp_path, monkeypatch):
+    real_sleep = asyncio.sleep
+    waits = []
+
+    async def sleep(delay, *args):
+        waits.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    chunks = [b"a" * CHUNK, b"b" * CHUNK, b"c" * 4096]
+    client = FakeClient(chunks)
+    client.name = "test"
+    client.session = BusySession(chunks, 12)
+
+    path = await client.handle_download(
+        (file_id(), str(tmp_path), "out.bin", False, 2 * CHUNK + 4096, None, ())
+    )
+
+    with open(path, "rb") as f:
+        assert f.read() == b"".join(chunks)
+
+    assert client.session.failures == 0
+    assert 30 in waits
+
+
+async def test_a_download_gives_up_on_a_datacentre_that_stays_busy(tmp_path, monkeypatch):
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay, *args):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    chunks = [b"a" * CHUNK, b"b" * CHUNK]
+    client = FakeClient(chunks)
+    client.name = "test"
+    client.session = BusySession(chunks, 1000)
+
+    with pytest.raises(ServiceUnavailable):
+        await client.handle_download(
+            (file_id(), str(tmp_path), "out.bin", False, 2 * CHUNK, None, ())
+        )
+
+
 FILE_ID = FileId(
     file_type=FileType.DOCUMENT, dc_id=2, media_id=1, access_hash=1
 ).encode()
@@ -227,6 +289,16 @@ async def test_a_single_named_paid_media_download_keeps_the_name(client):
     result = await client.download_media(info, file_name="shot.jpg")
 
     assert [os.path.basename(path) for path in result] == ["shot.jpg"]
+
+
+async def test_media_without_a_name_size_or_mime_type_still_downloads(client):
+    media = fake_media(None)
+    media.file_size = None
+    media.mime_type = None
+
+    result = await client.download_media(types.PaidMediaInfo(stars_amount=5, media=[media]))
+
+    assert [os.path.splitext(path)[1] for path in result] == [".zip"]
 
 
 async def test_paid_media_that_was_not_bought_is_not_downloadable(client):
@@ -638,6 +710,7 @@ def test_get_file_connects_to_the_redirected_dc():
 
 
 class MediaPoolFakeSession:
+    auth_key_rejected = False
     auth_key = b"k"
     server_address = "127.0.0.1"
     port = 443
@@ -652,6 +725,7 @@ def make_client(monkeypatch):
     client = Client.__new__(Client)
     client.media_session_pools = {}
     client._media_pool_demand = {}
+    client._media_pool_users = {}
     client._media_sessions_locks = {}
     client._session_creation_gate = asyncio.Semaphore(4)
 
@@ -810,6 +884,7 @@ async def test_pool_survives_a_lease_but_the_demand_does_not(monkeypatch):
 
 class MediaSessionPoolFakeSession:
     MAX_RETRIES = 10
+    auth_key_rejected = False
 
     def __init__(self, *args, **kwargs):
         self.auth_key = args[2]
@@ -992,3 +1067,85 @@ async def test_save_file_still_refuses_bytes():
 
     with pytest.raises(ValueError, match="Invalid file"):
         await client.save_file(b"payload")
+
+
+async def test_a_paused_transfer_leaves_slots_for_the_others():
+    from pyrogram.client import ReadAhead
+
+    budget = asyncio.Semaphore(4)
+    paused = ReadAhead(budget, own=ReadAhead.OWN_SLOTS)
+
+    for _ in range(4 + ReadAhead.OWN_SLOTS):
+        await paused.acquire()
+
+    assert budget.locked()
+
+    other = ReadAhead(budget, own=ReadAhead.OWN_SLOTS)
+
+    for _ in range(ReadAhead.OWN_SLOTS):
+        await asyncio.wait_for(other.acquire(), 1)
+
+    waiting = asyncio.ensure_future(other.acquire())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+
+    other.release()
+    await asyncio.wait_for(waiting, 1)
+
+    other.release_all()
+    paused.release_all()
+    assert budget._value == 4
+
+
+async def test_a_stream_holds_a_bounded_share_of_the_budget():
+    from pyrogram.client import ReadAhead
+
+    budget = asyncio.Semaphore(64)
+    stream = ReadAhead(budget, 16, ReadAhead.OWN_SLOTS)
+
+    for _ in range(16):
+        await stream.acquire()
+
+    waiting = asyncio.ensure_future(stream.acquire())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert budget._value == 64 - 16 + ReadAhead.OWN_SLOTS
+
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    stream.release_all()
+    assert budget._value == 64
+
+
+async def test_parallel_downloads_share_one_pacer(tmp_path):
+    data = os.urandom(3 * 1024 * 1024)
+    client = FakeClient([data[i:i + 1024 * 1024] for i in range(0, len(data), 1024 * 1024)])
+
+    async for _ in client.get_file(file_id(), len(data)):
+        pass
+
+    pacer = client._transfer_shared["download_pacer"]
+
+    async for _ in client.get_file(file_id(), len(data)):
+        pass
+
+    assert client._transfer_shared["download_pacer"] is pacer
+
+
+async def test_a_premium_transfer_draws_only_on_the_shared_budget():
+    from pyrogram.client import ReadAhead
+
+    budget = asyncio.Semaphore(2)
+    slots = ReadAhead(budget)
+
+    await slots.acquire()
+    await slots.acquire()
+
+    waiting = asyncio.ensure_future(slots.acquire())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    slots.release_all()
+    assert budget._value == 2
