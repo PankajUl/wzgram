@@ -147,7 +147,6 @@ class Dispatcher:
 
         self.handler_worker_tasks = []
         self.locks_list = []
-        self._modify_lock = asyncio.Lock()
 
         self.updates_queue = asyncio.Queue(maxsize=256)
         self.groups = OrderedDict()
@@ -386,6 +385,42 @@ class Dispatcher:
 
         self.update_parsers = {key: value for key_tuple, value in self.update_parsers.items() for key in key_tuple}
 
+    def _rebuild_loop_bound_state(self):
+        """Move the update queue, and the workers reading it, to the loop the client now runs on.
+
+        Called by the client when it first runs on a new loop, before any update is
+        queued there; whatever is still queued moves across. Workers of a started
+        dispatcher are dropped on the loop they ran on, cancelled there if it is
+        still open and never awaited from here, and as many start on this loop.
+        """
+        old = self.updates_queue
+        self.updates_queue = asyncio.Queue(maxsize=old.maxsize)
+
+        while not old.empty():
+            self.updates_queue.put_nowait(old.get_nowait())
+
+        started = bool(self.handler_worker_tasks)
+
+        for task in (*self.handler_worker_tasks, *self.relief_workers):
+            if not utils.left_on_another_loop(task):
+                task.cancel()
+
+        self.handler_worker_tasks.clear()
+        self.relief_workers.clear()
+        self.relief_capped = False
+        self.locks_list.clear()
+        self.parked = 0
+
+        if started:
+            for i in range(self.client.workers):
+                self.locks_list.append(asyncio.Lock())
+
+                self.handler_worker_tasks.append(
+                    asyncio.create_task(self.handler_worker(self.locks_list[-1]))
+                )
+
+            log.info("Moved %s HandlerTasks to a new event loop", self.client.workers)
+
     async def enqueue_update(self, update, users, chats) -> bool:
         """Hand an update to the workers, waiting for room. Returns False if dropped."""
         try:
@@ -437,7 +472,7 @@ class Dispatcher:
                     self.locks_list.append(asyncio.Lock())
 
                     self.handler_worker_tasks.append(
-                        self.client.loop.create_task(self.handler_worker(self.locks_list[-1]))
+                        asyncio.create_task(self.handler_worker(self.locks_list[-1]))
                     )
 
                 log.info("Started %s HandlerTasks", self.client.workers)
@@ -462,7 +497,15 @@ class Dispatcher:
         if not self.client.no_updates:
             self.parked = 0
 
-            for i in range(self.client.workers + len(self.relief_workers)):
+            # workers left on a loop that has since closed are gone already and
+            # take no sentinel
+            workers = [
+                task for task in (*self.handler_worker_tasks, *self.relief_workers)
+                if not utils.left_on_another_loop(task)
+            ]
+            sentinels = self.client.workers + len(self.relief_workers) if workers else 0
+
+            for i in range(sentinels):
                 try:
                     self.updates_queue.put_nowait(None)
                 except asyncio.QueueFull:
@@ -477,7 +520,7 @@ class Dispatcher:
                         )
                         break
 
-            for i in [*self.handler_worker_tasks, *self.relief_workers]:
+            for i in workers:
                 try:
                     await asyncio.wait_for(i, timeout=10)
                 except asyncio.TimeoutError:
@@ -608,7 +651,7 @@ class Dispatcher:
                 len(self.relief_workers)
             )
 
-        relief = self.client.loop.create_task(self.handler_worker(lock, relief=True))
+        relief = asyncio.create_task(self.handler_worker(lock, relief=True))
 
         # a retiring worker takes itself out, so the set never needs sweeping
         self.relief_workers.add(relief)
@@ -690,7 +733,7 @@ class Dispatcher:
                             if inspect.iscoroutinefunction(handler.callback):
                                 await handler.callback(self.client, *args)
                             else:
-                                await self.client.loop.run_in_executor(
+                                await asyncio.get_running_loop().run_in_executor(
                                     self.client.executor,
                                     handler.callback,
                                     self.client,
@@ -743,7 +786,7 @@ class Dispatcher:
                                 self.client, exc, update_handler, update, users, chats
                             )
                         else:
-                            await self.client.loop.run_in_executor(
+                            await asyncio.get_running_loop().run_in_executor(
                                 self.client.executor, handler.callback,
                                 self.client, exc, update_handler, update, users, chats
                             )
